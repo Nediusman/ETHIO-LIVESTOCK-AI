@@ -1,0 +1,25 @@
+name = "ethio-livestock-ai-api"
+main = "src/worker.ts"
+compatibility_date = "2025-12-01"
+compatibility_flags = ["nodejs_compat"]
+
+[vars]
+NODE_ENV = "production"
+AI_PROVIDER = "local-fallback"
+WEATHER_PROVIDER = "open-meteo"
+
+# Configure Hyperdrive, R2, and KV IDs per environment before deploying:
+# [[hyperdrive]]
+# binding = "HYPERDRIVE"
+# id = "<your-hyperdrive-id>"
+#
+# [[r2_buckets]]
+# binding = "MEDIA_BUCKET"
+# bucket_name = "ethio-livestock-media"
+#
+# [[kv_namespaces]]
+# binding = "RATE_LIMIT_KV"
+# id = "<your-kv-id>"
+
+[triggers]
+crons = ["0 2 * * *"]

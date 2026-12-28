@@ -1,0 +1,36 @@
+{
+  "name": "ethio-livestock-ai",
+  "version": "1.0.0",
+  "private": true,
+  "description": "ETHIO LIVESTOCK AI - Multilingual, offline-first Ethiopian livestock management, veterinary, AI, and Credit Passport PWA",
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev:api": "npm --workspace=@ethio/api run dev",
+    "dev:web": "npm --workspace=@ethio/web run dev",
+    "build": "npm run build:packages && npm --workspace=@ethio/api run build && npm --workspace=@ethio/web run build",
+    "build:packages": "tsc -b packages/shared packages/validation packages/crypto packages/translations packages/database packages/offline-sync packages/ai-engine",
+    "typecheck": "tsc --noEmit -p tsconfig.base.json",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "db:migrate": "npm --workspace=@ethio/database run migrate",
+    "db:seed": "npm --workspace=@ethio/database run seed",
+    "i18n:check": "npm --workspace=@ethio/translations run check",
+    "mobile:sync": "npm --workspace=@ethio/web run mobile:sync",
+    "mobile:android": "npm --workspace=@ethio/web run mobile:android",
+    "mobile:ios": "npm --workspace=@ethio/web run mobile:ios"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "fast-check": "^3.23.2",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}
