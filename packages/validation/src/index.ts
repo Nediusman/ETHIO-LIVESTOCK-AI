@@ -155,3 +155,173 @@ export const issueCreditPassportSchema = z.object({
   }),
   validityDays: z.number().int().min(7).max(365).default(90),
 });
+
+// Phase 2: Livestock Lifecycle Schemas
+export const createAnimalEventSchema = z.object({
+  farmId: z.string().uuid(),
+  animalId: z.string().uuid().optional(),
+  batchId: z.string().uuid().optional(),
+  species: z.enum(LIVESTOCK_SPECIES),
+  eventType: z.enum([
+    'feeding',
+    'weight_check',
+    'parasite_control',
+    'aquaculture_water_quality',
+    'aquaculture_stocking',
+    'hive_inspection',
+    'colony_health',
+    'pest_control',
+    'pregnancy_check',
+    'general',
+  ]),
+  eventDate: z.string().datetime().optional(),
+  details: z.record(z.unknown()).default({}),
+  notes: z.string().max(1000).optional(),
+});
+
+export const createBreedingSchema = z.object({
+  farmId: z.string().uuid(),
+  species: z.enum(LIVESTOCK_SPECIES),
+  motherAnimalId: z.string().uuid().optional(),
+  fatherAnimalId: z.string().uuid().optional(),
+  batchId: z.string().uuid().optional(),
+  method: z.enum(['natural', 'artificial_insemination', 'queen_mating', 'hatchery']).default('natural'),
+  breedingDate: z.string().datetime().optional(),
+  expectedBirthDate: z.string().datetime().optional(),
+  status: z.enum(['bred', 'pregnant', 'delivered', 'failed']).default('bred'),
+  notes: z.string().max(1000).optional(),
+});
+
+export const createOffspringSchema = z.object({
+  breedingRecordId: z.string().uuid(),
+  farmId: z.string().uuid(),
+  offspringAnimalId: z.string().uuid().optional(),
+  birthDate: z.string().datetime().optional(),
+  count: z.number().int().positive().default(1),
+  survivalStatus: z.enum(['alive', 'stillborn', 'died_neonatal']).default('alive'),
+  birthWeightKg: z.number().positive().optional(),
+  notes: z.string().max(1000).optional(),
+});
+
+export const createMortalitySchema = z.object({
+  farmId: z.string().uuid(),
+  animalId: z.string().uuid().optional(),
+  batchId: z.string().uuid().optional(),
+  species: z.enum(LIVESTOCK_SPECIES),
+  count: z.number().int().positive().default(1),
+  cause: z.string().min(2).max(150),
+  occurredAt: z.string().datetime().optional(),
+  notes: z.string().max(1000).optional(),
+});
+
+export const createTransferSchema = z.object({
+  farmId: z.string().uuid(),
+  toFarmId: z.string().uuid().optional(),
+  animalId: z.string().uuid().optional(),
+  batchId: z.string().uuid().optional(),
+  species: z.enum(LIVESTOCK_SPECIES),
+  transferType: z.enum(['internal_move', 'sale', 'purchase', 'gift', 'disposal']),
+  count: z.number().int().positive().default(1),
+  counterpartyName: z.string().max(150).optional(),
+  priceEtb: z.number().nonnegative().optional(),
+  occurredAt: z.string().datetime().optional(),
+  notes: z.string().max(1000).optional(),
+});
+
+// Phase 2: Farm Management Schemas
+export const createFarmWorkerSchema = z.object({
+  fullName: z.string().min(2).max(150),
+  phone: z.string().max(32).optional(),
+  roleTitle: z.string().min(2).max(80),
+  responsibilities: z.string().max(500).optional(),
+});
+
+export const createFarmAssetSchema = z.object({
+  assetType: z.enum(['equipment', 'pond', 'tank', 'hive_equipment', 'housing', 'vehicle', 'other']),
+  name: z.string().min(2).max(150),
+  quantity: z.number().int().positive().default(1),
+  condition: z.enum(['excellent', 'good', 'fair', 'needs_repair']).default('good'),
+  estimatedValueEtb: z.number().nonnegative().optional(),
+  notes: z.string().max(500).optional(),
+});
+
+export const createFeedInventorySchema = z.object({
+  feedName: z.string().min(2).max(120),
+  feedType: z.enum(['roughage', 'concentrate', 'mineral', 'silage', 'poultry_mash', 'fish_pellet', 'sugar_syrup', 'other']),
+  quantityKg: z.number().nonnegative(),
+  reorderLevelKg: z.number().nonnegative().optional(),
+  unitCostEtb: z.number().nonnegative().optional(),
+});
+
+export const createWaterResourceSchema = z.object({
+  name: z.string().min(2).max(120),
+  sourceType: z.enum(['borehole', 'river', 'pond', 'spring', 'rainwater', 'piped']),
+  capacityLiters: z.number().nonnegative().optional(),
+  availabilityStatus: z.enum(['adequate', 'low', 'critical', 'dry']).default('adequate'),
+  notes: z.string().max(500).optional(),
+});
+
+export const createPastureRecordSchema = z.object({
+  paddockName: z.string().min(2).max(120),
+  areaHectares: z.number().positive().optional(),
+  forageType: z.string().max(100).optional(),
+  condition: z.enum(['excellent', 'good', 'overgrazed', 'degraded']).default('good'),
+  grazingStatus: z.enum(['active', 'resting', 'closed']).default('active'),
+  notes: z.string().max(500).optional(),
+});
+
+export const createFarmActivitySchema = z.object({
+  activityType: z.string().min(2).max(64),
+  title: z.string().min(2).max(150),
+  performedBy: z.string().max(150).optional(),
+  activityDate: z.string().datetime().optional(),
+  notes: z.string().max(1000).optional(),
+});
+
+export const createFarmDocumentSchema = z.object({
+  documentType: z.enum(['ownership_deed', 'permit', 'certificate', 'inspection', 'other']),
+  title: z.string().min(2).max(150),
+  referenceNumber: z.string().max(80).optional(),
+  storageKey: z.string().max(500).optional(),
+  notes: z.string().max(500).optional(),
+});
+
+// Phase 3: Veterinary, Appointments, Campaigns & Sync Conflicts
+export const registerVetProfileSchema = z.object({
+  licenseNumber: z.string().min(3).max(80),
+  specialization: z.string().max(120).optional(),
+});
+
+export const verifyVetProfileSchema = z.object({
+  status: z.enum(['verified', 'rejected']),
+});
+
+export const createAppointmentSchema = z.object({
+  farmId: z.string().uuid(),
+  veterinarianId: z.string().uuid(),
+  animalId: z.string().uuid().optional(),
+  scheduledAt: z.string().datetime(),
+  durationMinutes: z.number().int().min(10).max(240).default(30),
+  reason: z.string().min(3).max(250),
+  notes: z.string().max(1000).optional(),
+});
+
+export const updateAppointmentSchema = z.object({
+  status: z.enum(['requested', 'confirmed', 'rescheduled', 'cancelled', 'completed']),
+  scheduledAt: z.string().datetime().optional(),
+  notes: z.string().max(1000).optional(),
+});
+
+export const createVaccinationCampaignSchema = z.object({
+  title: z.string().min(3).max(150),
+  species: z.enum(LIVESTOCK_SPECIES),
+  vaccineName: z.string().min(2).max(150),
+  regionName: z.string().max(120).optional(),
+  targetCount: z.number().int().nonnegative().default(0),
+  startDate: z.string().datetime().optional(),
+  endDate: z.string().datetime().optional(),
+});
+
+export const resolveConflictSchema = z.object({
+  resolution: z.enum(['resolved_local', 'resolved_server']),
+});

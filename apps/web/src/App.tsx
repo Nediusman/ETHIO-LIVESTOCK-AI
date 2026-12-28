@@ -1,12 +1,10 @@
-import React, { useEffect, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  FARM_TYPES,
   LANGUAGE_METADATA,
   SUPPORTED_LANGUAGES,
   formatLocalizedDate,
-  type FarmType,
   type SupportedLanguage,
 } from '@ethio/shared';
 import { getDirection } from '@ethio/translations';
@@ -15,7 +13,6 @@ import {
   LogOut,
   RefreshCw,
   Sprout,
-  Tractor,
   Wifi,
   WifiOff,
 } from 'lucide-react';
@@ -27,15 +24,19 @@ import {
   syncPendingOfflineOperations,
   type AuthUser,
 } from './lib/api';
+import { clearOfflineSessionData } from '@ethio/offline-sync';
 import { AuthPanel } from './components/AuthPanel';
-import { LivestockModule } from './components/LivestockModule';
-import { VetAndAiModule } from './components/VetAndAiModule';
-import { FinanceAndPassportModule } from './components/FinanceAndPassportModule';
-import { EcosystemModule } from './components/EcosystemModule';
-import { SearchKnowledgeHub } from './components/SearchKnowledgeHub';
-import { AdminExtensionPortal } from './components/AdminExtensionPortal';
 
-type Tab = 'dashboard' | 'farms' | 'livestock' | 'vet_ai' | 'finance' | 'ecosystem' | 'search' | 'admin_ext';
+const LivestockModule = lazy(() => import('./components/LivestockModule').then((m) => ({ default: m.LivestockModule })));
+const FarmManagementModule = lazy(() => import('./components/FarmManagementModule').then((m) => ({ default: m.FarmManagementModule })));
+const VetAndAiModule = lazy(() => import('./components/VetAndAiModule').then((m) => ({ default: m.VetAndAiModule })));
+const FinanceAndPassportModule = lazy(() => import('./components/FinanceAndPassportModule').then((m) => ({ default: m.FinanceAndPassportModule })));
+const EcosystemModule = lazy(() => import('./components/EcosystemModule').then((m) => ({ default: m.EcosystemModule })));
+const SearchKnowledgeHub = lazy(() => import('./components/SearchKnowledgeHub').then((m) => ({ default: m.SearchKnowledgeHub })));
+const AdminExtensionPortal = lazy(() => import('./components/AdminExtensionPortal').then((m) => ({ default: m.AdminExtensionPortal })));
+const NotificationsPanel = lazy(() => import('./components/NotificationsPanel').then((m) => ({ default: m.NotificationsPanel })));
+
+type Tab = 'dashboard' | 'farms' | 'livestock' | 'vet_ai' | 'finance' | 'ecosystem' | 'search' | 'notifications' | 'admin_ext';
 
 export const App: React.FC = () => {
   const { t, i18n } = useTranslation(['common', 'dashboard', 'farms', 'auth']);
@@ -46,11 +47,6 @@ export const App: React.FC = () => {
   const [online, setOnline] = useState<boolean>(typeof navigator !== 'undefined' ? navigator.onLine : true);
   const [pendingCount, setPendingCount] = useState<number>(0);
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
-
-  // Farm creation state
-  const [farmName, setFarmName] = useState('');
-  const [farmType, setFarmType] = useState<FarmType>('smallholder');
-  const [locality, setLocality] = useState('');
 
   const lang = (i18n.language as SupportedLanguage) || 'en';
   const dir = getDirection(lang);
@@ -82,19 +78,6 @@ export const App: React.FC = () => {
     enabled: Boolean(user),
   });
 
-  const createFarm = useMutation({
-    mutationFn: () =>
-      apiFetch('/api/v1/farms', {
-        method: 'POST',
-        body: JSON.stringify({ name: farmName, farmType, localityName: locality || undefined }),
-      }),
-    onSuccess: () => {
-      setFarmName('');
-      setLocality('');
-      void qc.invalidateQueries({ queryKey: ['farms'] });
-    },
-  });
-
   function handleLanguageChange(newLang: SupportedLanguage) {
     localStorage.setItem('ethio_lang', newLang);
     void i18n.changeLanguage(newLang);
@@ -113,6 +96,7 @@ export const App: React.FC = () => {
   }
 
   function handleLogout() {
+    void clearOfflineSessionData(offlineDb, user?.id);
     clearAuthSession();
     setUser(null);
     qc.clear();
@@ -219,6 +203,7 @@ export const App: React.FC = () => {
                   ['finance', 'Finance & Credit Passport'],
                   ['ecosystem', 'Marketplace, IoT & Climate'],
                   ['search', 'Search & Knowledge'],
+                  ['notifications', 'Notifications'],
                   ['admin_ext', 'Admin, Extension & Sync'],
                 ] as Array<[Tab, string]>
               ).map(([id, label]) => (
@@ -257,71 +242,21 @@ export const App: React.FC = () => {
               </div>
             )}
 
-            {tab === 'farms' && (
-              <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    createFarm.mutate();
-                  }}
-                  className="space-y-3 rounded-2xl border border-stone-200 bg-white p-5 shadow-xs"
-                >
-                  <h3 className="flex items-center gap-2 font-semibold text-stone-900">
-                    <Tractor className="h-5 w-5 text-green-700" />
-                    {t('farms:registerFarm')}
-                  </h3>
-                  <input
-                    required
-                    placeholder={t('farms:farmName')}
-                    value={farmName}
-                    onChange={(e) => setFarmName(e.target.value)}
-                    className="w-full rounded-xl border border-stone-300 px-3 py-2 text-sm"
-                  />
-                  <select
-                    value={farmType}
-                    onChange={(e) => setFarmType(e.target.value as FarmType)}
-                    className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm"
-                  >
-                    {FARM_TYPES.map((ft) => (
-                      <option key={ft} value={ft}>{ft}</option>
-                    ))}
-                  </select>
-                  <input
-                    placeholder="Locality / Kebele"
-                    value={locality}
-                    onChange={(e) => setLocality(e.target.value)}
-                    className="w-full rounded-xl border border-stone-300 px-3 py-2 text-sm"
-                  />
-                  <button
-                    type="submit"
-                    className="rounded-xl bg-green-800 px-4 py-2 text-sm font-semibold text-white hover:bg-green-900"
-                  >
-                    {t('common:save')}
-                  </button>
-                </form>
+            <Suspense fallback={<div className="rounded-xl bg-white p-6 text-sm text-stone-500">{t('common:loading')}</div>}>
+              {tab === 'farms' && <FarmManagementModule userId={user.id} farms={farms} />}
 
-                <div className="space-y-3 rounded-2xl border border-stone-200 bg-white p-5 shadow-xs">
-                  <h3 className="font-semibold text-stone-900">{t('farms:title')} ({farms.length})</h3>
-                  {farms.map((f) => (
-                    <div key={f.id} className="rounded-xl border border-stone-200 bg-stone-50 p-3 text-sm">
-                      <p className="font-semibold text-stone-900">{f.name}</p>
-                      <p className="text-xs text-stone-500">{f.farm_type} {f.locality_name ? `• ${f.locality_name}` : ''}</p>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            {tab === 'livestock' && <LivestockModule userId={user.id} farms={farms} />}
-            {tab === 'vet_ai' && (
-              <VetAndAiModule farmId={farms[0]?.id} userRoles={user.roles ?? ['farmer']} language={lang} />
-            )}
-            {tab === 'finance' && <FinanceAndPassportModule farmId={farms[0]?.id} language={lang} />}
-            {tab === 'ecosystem' && <EcosystemModule farmId={farms[0]?.id} />}
-            {tab === 'search' && <SearchKnowledgeHub />}
-            {tab === 'admin_ext' && (
-              <AdminExtensionPortal farmId={farms[0]?.id} userRoles={user.roles ?? ['farmer']} />
-            )}
+              {tab === 'livestock' && <LivestockModule userId={user.id} farms={farms} />}
+              {tab === 'vet_ai' && (
+                <VetAndAiModule farmId={farms[0]?.id} userRoles={user.roles ?? ['farmer']} language={lang} />
+              )}
+              {tab === 'finance' && <FinanceAndPassportModule farmId={farms[0]?.id} language={lang} />}
+              {tab === 'ecosystem' && <EcosystemModule farmId={farms[0]?.id} />}
+              {tab === 'search' && <SearchKnowledgeHub />}
+              {tab === 'notifications' && <NotificationsPanel />}
+              {tab === 'admin_ext' && (
+                <AdminExtensionPortal userId={user.id} farmId={farms[0]?.id} userRoles={user.roles ?? ['farmer']} />
+              )}
+            </Suspense>
           </div>
         )}
       </main>

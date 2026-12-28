@@ -197,3 +197,144 @@ export function forecastProductionSeries(
     generatedAt,
   };
 }
+
+export interface FarmRecommendationContext {
+  farmName: string;
+  animalCount: number;
+  totalFeedKg: number;
+  waterResourceCount: number;
+  openDiseaseReports: number;
+  recentVaccinationCount: number;
+}
+
+export interface ExplainableRecommendation {
+  category: 'feeding' | 'vaccination' | 'water_pasture' | 'veterinary' | 'financial';
+  recommendation: string;
+  rationale: string;
+  supportingRecords: string[];
+  limitations: string;
+  requiresVetReview: boolean;
+}
+
+export function generateFarmRecommendations(ctx: FarmRecommendationContext): ExplainableRecommendation[] {
+  const recs: ExplainableRecommendation[] = [];
+
+  if (ctx.openDiseaseReports > 0) {
+    recs.push({
+      category: 'veterinary',
+      recommendation: 'Schedule a verified veterinarian review for active health concern reports.',
+      rationale: `${ctx.openDiseaseReports} unresolved health report(s) exist for ${ctx.farmName}.`,
+      supportingRecords: [`disease_reports: ${ctx.openDiseaseReports} open`],
+      limitations: 'Preliminary triage only; clinical diagnosis and prescriptions require a licensed veterinarian.',
+      requiresVetReview: true,
+    });
+  }
+
+  if (ctx.animalCount > 0 && ctx.totalFeedKg < ctx.animalCount * 20) {
+    recs.push({
+      category: 'feeding',
+      recommendation: 'Replenish roughage/concentrate feed stock (e.g., teff straw, noug cake, or forage).',
+      rationale: `Current recorded feed (${ctx.totalFeedKg} kg) is below 20 kg per registered animal (${ctx.animalCount}).`,
+      supportingRecords: [`animals: ${ctx.animalCount}`, `feed_inventory: ${ctx.totalFeedKg} kg`],
+      limitations: 'Assumes all feed stock is logged in Feed Inventory; does not measure free-range pasture intake.',
+      requiresVetReview: false,
+    });
+  }
+
+  if (ctx.animalCount > 0 && ctx.recentVaccinationCount === 0) {
+    recs.push({
+      category: 'vaccination',
+      recommendation: 'Review seasonal NVI Ethiopia vaccination schedules (FMD, LSD, PPR, or Newcastle I-2).',
+      rationale: 'No vaccination records are currently logged for this farm.',
+      supportingRecords: [`vaccinations: 0`, `animals: ${ctx.animalCount}`],
+      limitations: 'Consult local Woreda veterinary office for active regional campaign dates.',
+      requiresVetReview: true,
+    });
+  }
+
+  if (ctx.waterResourceCount === 0) {
+    recs.push({
+      category: 'water_pasture',
+      recommendation: 'Register farm water sources to monitor seasonal drought and hydration capacity.',
+      rationale: 'No water resources are recorded for this farm.',
+      supportingRecords: ['water_resources: 0'],
+      limitations: 'Based solely on registered farm resource records.',
+      requiresVetReview: false,
+    });
+  }
+
+  return recs;
+}
+
+export interface DiseaseRiskAssessment {
+  riskLevel: 'low' | 'moderate' | 'elevated';
+  score: number;
+  indicators: string[];
+  disclaimer: string;
+  requiresVetEscalation: boolean;
+}
+
+export function assessDiseaseRisk(input: {
+  openReportsCount: number;
+  emergencyReportsCount: number;
+  recentMortalityCount: number;
+}): DiseaseRiskAssessment {
+  let score = 0;
+  const indicators: string[] = [];
+
+  if (input.emergencyReportsCount > 0) {
+    score += 45;
+    indicators.push(`${input.emergencyReportsCount} high/emergency symptom report(s)`);
+  }
+  if (input.openReportsCount > 0) {
+    score += Math.min(30, input.openReportsCount * 10);
+    indicators.push(`${input.openReportsCount} unverified/open health report(s)`);
+  }
+  if (input.recentMortalityCount > 0) {
+    score += Math.min(25, input.recentMortalityCount * 5);
+    indicators.push(`${input.recentMortalityCount} recent mortality event(s)`);
+  }
+
+  const riskLevel = score >= 55 ? 'elevated' : score >= 25 ? 'moderate' : 'low';
+  return {
+    riskLevel,
+    score: Math.min(100, score),
+    indicators: indicators.length > 0 ? indicators : ['No active symptom or mortality alerts'],
+    disclaimer:
+      'Preliminary risk indicator only. Not a veterinary diagnosis or an officially confirmed disease outbreak.',
+    requiresVetEscalation: riskLevel !== 'low',
+  };
+}
+
+export const SPEECH_CAPABILITY_MATRIX: Record<
+  SupportedLanguage,
+  { sttSupported: boolean; ttsSupported: boolean; bcp47: string; note: string }
+> = {
+  en: { sttSupported: true, ttsSupported: true, bcp47: 'en-US', note: 'Supported via browser Web Speech API' },
+  ar: { sttSupported: true, ttsSupported: true, bcp47: 'ar-SA', note: 'Supported via browser Web Speech API' },
+  am: { sttSupported: true, ttsSupported: false, bcp47: 'am-ET', note: 'STT supported on select browsers; TTS unavailable natively' },
+  om: { sttSupported: false, ttsSupported: false, bcp47: 'om-ET', note: 'Speech recognition/synthesis unavailable; use text input' },
+  so: { sttSupported: false, ttsSupported: false, bcp47: 'so-SO', note: 'Speech recognition/synthesis unavailable; use text input' },
+  aa: { sttSupported: false, ttsSupported: false, bcp47: 'aa-ET', note: 'Speech recognition/synthesis unavailable; use text input' },
+  ti: { sttSupported: false, ttsSupported: false, bcp47: 'ti-ET', note: 'Speech recognition/synthesis unavailable; use text input' },
+};
+
+export function observeLivestockImage(input: {
+  species: LivestockSpecies;
+  fileName: string;
+  byteSize: number;
+}): {
+  preliminaryObservations: string[];
+  confidenceNote: string;
+  disclaimer: string;
+} {
+  return {
+    preliminaryObservations: [
+      `Image received (${input.fileName}, ${Math.round(input.byteSize / 1024)} KB) for ${input.species} visual review.`,
+      'Automated breed/disease vision model is not yet calibrated; attach this image to a Veterinary Consultation for professional inspection.',
+    ],
+    confidenceNote: 'Low (no validated clinical vision model attached)',
+    disclaimer:
+      'Preliminary visual logging only. Image analysis cannot reliably diagnose livestock diseases or confirm breed.',
+  };
+}

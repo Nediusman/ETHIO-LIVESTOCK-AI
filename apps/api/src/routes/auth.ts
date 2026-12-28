@@ -2,8 +2,8 @@ import { Hono } from 'hono';
 import { zValidator } from '@hono/zod-validator';
 import { registerSchema, loginSchema } from '@ethio/validation';
 import { hashPassword, verifyPassword } from '../lib/password.js';
-import { signJwt } from '../lib/jwt.js';
-import { authMiddleware, type AppEnv } from '../middleware/auth.js';
+import { hashSessionToken, signJwt } from '../lib/jwt.js';
+import { authMiddleware, extractAuthToken, type AppEnv } from '../middleware/auth.js';
 
 export const authRoutes = new Hono<AppEnv>();
 
@@ -77,6 +77,18 @@ authRoutes.post('/register', zValidator('json', registerSchema), async (c) => {
     c.get('jwtSecret')
   );
 
+  const tokenHash = await hashSessionToken(token);
+  await db
+    .insertInto('sessions')
+    .values({
+      user_id: user.id,
+      token_hash: tokenHash,
+      expires_at: new Date(Date.now() + 7 * 86_400_000),
+      ip_address: c.req.header('CF-Connecting-IP') ?? c.req.header('x-forwarded-for') ?? null,
+      user_agent: c.req.header('User-Agent') ?? null,
+    })
+    .execute();
+
   c.header(
     'Set-Cookie',
     `ethio_session=${encodeURIComponent(token)}; HttpOnly; Path=/; SameSite=Lax; Max-Age=604800`
@@ -118,6 +130,18 @@ authRoutes.post('/login', zValidator('json', loginSchema), async (c) => {
     c.get('jwtSecret')
   );
 
+  const tokenHash = await hashSessionToken(token);
+  await db
+    .insertInto('sessions')
+    .values({
+      user_id: user.id,
+      token_hash: tokenHash,
+      expires_at: new Date(Date.now() + 7 * 86_400_000),
+      ip_address: c.req.header('CF-Connecting-IP') ?? c.req.header('x-forwarded-for') ?? null,
+      user_agent: c.req.header('User-Agent') ?? null,
+    })
+    .execute();
+
   c.header(
     'Set-Cookie',
     `ethio_session=${encodeURIComponent(token)}; HttpOnly; Path=/; SameSite=Lax; Max-Age=604800`
@@ -150,7 +174,43 @@ authRoutes.get('/me', authMiddleware, async (c) => {
   return c.json({ user, roles: jwtUser.roles });
 });
 
-authRoutes.post('/logout', (c) => {
+authRoutes.get('/export-my-data', authMiddleware, async (c) => {
+  const db = c.get('db');
+  const jwtUser = c.get('user')!;
+
+  const [user, farms, animals, transactions, passports] = await Promise.all([
+    db
+      .selectFrom('users')
+      .select(['id', 'email', 'phone', 'full_name', 'preferred_language', 'calendar_preference', 'created_at'])
+      .where('id', '=', jwtUser.sub)
+      .executeTakeFirst(),
+    db.selectFrom('farms').selectAll().where('owner_id', '=', jwtUser.sub).execute(),
+    db.selectFrom('animals').selectAll().where('owner_id', '=', jwtUser.sub).execute(),
+    db.selectFrom('transactions').selectAll().where('owner_id', '=', jwtUser.sub).execute(),
+    db.selectFrom('credit_passports').select(['id', 'passport_code', 'status', 'issued_at', 'expires_at']).where('farmer_id', '=', jwtUser.sub).execute(),
+  ]);
+
+  return c.json({
+    exportedAt: new Date().toISOString(),
+    user,
+    farms,
+    animals,
+    transactions,
+    creditPassports: passports,
+  });
+});
+
+authRoutes.post('/logout', async (c) => {
+  const token = extractAuthToken(c);
+  if (token) {
+    const db = c.get('db');
+    const tokenHash = await hashSessionToken(token);
+    await db
+      .updateTable('sessions')
+      .set({ revoked_at: new Date() })
+      .where('token_hash', '=', tokenHash)
+      .execute();
+  }
   c.header('Set-Cookie', 'ethio_session=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0');
   return c.json({ ok: true });
 });

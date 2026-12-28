@@ -9,14 +9,19 @@ export const EcosystemModule: React.FC<{ farmId?: string }> = ({ farmId }) => {
   const qc = useQueryClient();
   const [title, setTitle] = useState('');
   const [price, setPrice] = useState('');
-  const [locationName, setLocationName] = useState('Addis Ababa');
+  const [locationName] = useState('Addis Ababa');
   const [deviceName, setDeviceName] = useState('');
   const [deviceCode, setDeviceCode] = useState('');
   const [issuedApiKey, setIssuedApiKey] = useState<string | null>(null);
   const [orderNotice, setOrderNotice] = useState<string | null>(null);
+  const [searchQ, setSearchQ] = useState('');
+  const [filterSpecies, setFilterSpecies] = useState('');
+  const [thresholdDeviceId, setThresholdDeviceId] = useState('');
+  const [thresholdSensor, setThresholdSensor] = useState('water_temperature');
+  const [thresholdMax, setThresholdMax] = useState('30');
 
   const listingsQuery = useQuery({
-    queryKey: ['marketplace-listings'],
+    queryKey: ['marketplace-listings', searchQ, filterSpecies],
     queryFn: () =>
       apiFetch<{
         listings: Array<{
@@ -26,7 +31,7 @@ export const EcosystemModule: React.FC<{ farmId?: string }> = ({ farmId }) => {
           askingPriceEtb: number;
           location_name: string;
         }>;
-      }>('/api/v1/marketplace/listings'),
+      }>(`/api/v1/marketplace/listings?q=${encodeURIComponent(searchQ)}&species=${encodeURIComponent(filterSpecies)}`),
   });
 
   const weatherQuery = useQuery({
@@ -55,6 +60,44 @@ export const EcosystemModule: React.FC<{ farmId?: string }> = ({ farmId }) => {
       apiFetch<{
         readings: Array<{ id: string; device_name: string; sensor_type: string; value: number; unit: string }>;
       }>('/api/v1/iot/readings'),
+  });
+
+  const alertsQuery = useQuery({
+    queryKey: ['iot-alerts'],
+    queryFn: () =>
+      apiFetch<{
+        alerts: Array<{ id: string; sensor_type: string; observed_value: number; threshold_note: string; severity: string; status: string }>;
+      }>('/api/v1/iot/alerts'),
+  });
+
+  const insightsQuery = useQuery({
+    queryKey: ['climate-insights'],
+    queryFn: () =>
+      apiFetch<{ insights: Array<{ category: string; guidance: string; basis: string }> }>('/api/v1/climate/insights'),
+  });
+
+  const addThreshold = useMutation({
+    mutationFn: () =>
+      apiFetch('/api/v1/iot/thresholds', {
+        method: 'POST',
+        body: JSON.stringify({
+          deviceId: thresholdDeviceId || devicesQuery.data?.devices[0]?.id,
+          sensorType: thresholdSensor,
+          maxValue: Number(thresholdMax),
+          severity: 'critical',
+        }),
+      }),
+    onSuccess: () => void qc.invalidateQueries({ queryKey: ['iot-alerts'] }),
+  });
+
+  const ackAlert = useMutation({
+    mutationFn: (id: string) => apiFetch(`/api/v1/iot/alerts/${id}/acknowledge`, { method: 'POST' }),
+    onSuccess: () => void qc.invalidateQueries({ queryKey: ['iot-alerts'] }),
+  });
+
+  const rotateKey = useMutation({
+    mutationFn: (id: string) => apiFetch<{ apiKeyOnce: string }>(`/api/v1/iot/devices/${id}/rotate-key`, { method: 'POST' }),
+    onSuccess: (res) => setIssuedApiKey(res.apiKeyOnce),
   });
 
   const registerDevice = useMutation({
@@ -113,6 +156,19 @@ export const EcosystemModule: React.FC<{ farmId?: string }> = ({ farmId }) => {
           {t('marketplace:title')}
         </h3>
         <p className="rounded-lg bg-stone-100 p-2 text-xs text-stone-600">{t('marketplace:disclaimer')}</p>
+
+        <div className="grid grid-cols-2 gap-2">
+          <input placeholder="Search marketplace..." value={searchQ} onChange={(e) => setSearchQ(e.target.value)} className="rounded-xl border border-stone-300 px-3 py-1.5 text-xs" />
+          <select value={filterSpecies} onChange={(e) => setFilterSpecies(e.target.value)} className="rounded-xl border border-stone-300 bg-white px-3 py-1.5 text-xs">
+            <option value="">All Species</option>
+            <option value="cattle">Cattle</option>
+            <option value="goats">Goats</option>
+            <option value="sheep">Sheep</option>
+            <option value="poultry">Poultry</option>
+            <option value="aquaculture">Aquaculture</option>
+            <option value="beekeeping">Beekeeping</option>
+          </select>
+        </div>
 
         {farmId && (
           <form
@@ -193,6 +249,12 @@ export const EcosystemModule: React.FC<{ farmId?: string }> = ({ farmId }) => {
               {weatherQuery.data?.limitation ?? 'Loading weather intelligence...'}
             </p>
           )}
+          {(insightsQuery.data?.insights ?? []).map((ins, i) => (
+            <div key={i} className="mt-2 rounded-lg bg-stone-50 p-2 text-xs">
+              <p className="font-medium text-stone-800">{ins.guidance}</p>
+              <p className="text-[11px] text-stone-500">{ins.basis}</p>
+            </div>
+          ))}
         </div>
 
         <div className="space-y-3 rounded-2xl border border-stone-200 bg-white p-5 shadow-xs">
@@ -240,9 +302,23 @@ export const EcosystemModule: React.FC<{ farmId?: string }> = ({ farmId }) => {
           ) : (
             <div className="space-y-2">
               {devicesQuery.data?.devices.map((d) => (
-                <div key={d.id} className="flex justify-between rounded-xl border border-stone-200 bg-stone-50 p-2.5 text-xs">
-                  <span className="font-semibold">{d.name} ({d.device_code})</span>
-                  <span className="text-green-700">{d.status}</span>
+                <div key={d.id} className="flex items-center justify-between rounded-xl border border-stone-200 bg-stone-50 p-2.5 text-xs">
+                  <span className="font-semibold">{d.name} ({d.device_code}) • {d.status}</span>
+                  <button type="button" onClick={() => rotateKey.mutate(d.id)} className="rounded bg-stone-200 px-2 py-0.5 text-[11px] font-medium">Rotate Key</button>
+                </div>
+              ))}
+              <form onSubmit={(e) => { e.preventDefault(); addThreshold.mutate(); }} className="flex flex-wrap gap-1.5 pt-1">
+                <select value={thresholdDeviceId || devicesQuery.data?.devices[0]?.id || ''} onChange={(e) => setThresholdDeviceId(e.target.value)} className="rounded-lg border border-stone-300 bg-white px-2 py-1 text-xs">
+                  {devicesQuery.data?.devices.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
+                </select>
+                <input value={thresholdSensor} onChange={(e) => setThresholdSensor(e.target.value)} className="w-28 rounded-lg border border-stone-300 px-2 py-1 text-xs" />
+                <input type="number" value={thresholdMax} onChange={(e) => setThresholdMax(e.target.value)} className="w-16 rounded-lg border border-stone-300 px-2 py-1 text-xs" />
+                <button type="submit" className="rounded-lg bg-amber-700 px-2.5 py-1 text-xs font-semibold text-white">Add Max Rule</button>
+              </form>
+              {(alertsQuery.data?.alerts ?? []).map((a) => (
+                <div key={a.id} className="flex items-center justify-between rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 text-xs text-red-900">
+                  <span>{a.sensor_type}: {a.threshold_note} ({a.status})</span>
+                  {a.status === 'open' && <button type="button" onClick={() => ackAlert.mutate(a.id)} className="rounded bg-white px-2 py-0.5 font-semibold ring-1 ring-red-300">Ack</button>}
                 </div>
               ))}
               {(readingsQuery.data?.readings ?? []).slice(0, 5).map((r) => (

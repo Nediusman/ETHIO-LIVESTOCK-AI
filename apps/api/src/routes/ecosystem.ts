@@ -1,23 +1,38 @@
 import { Hono } from 'hono';
 import { zValidator } from '@hono/zod-validator';
-import { createListingSchema, iotReadingSchema, syncBatchSchema } from '@ethio/validation';
+import { createListingSchema, resolveConflictSchema, syncBatchSchema } from '@ethio/validation';
 import { fromMinorUnits, toMinorUnits } from '@ethio/shared';
-import { authMiddleware, requireRole, type AppEnv } from '../middleware/auth.js';
+import { authMiddleware, type AppEnv } from '../middleware/auth.js';
 
 export const ecosystemRoutes = new Hono<AppEnv>();
 
 // Marketplace
 ecosystemRoutes.get('/marketplace/listings', async (c) => {
   const db = c.get('db');
+  const q = c.req.query('q')?.trim().toLowerCase();
+  const species = c.req.query('species');
+  const category = c.req.query('category');
+  const maxPrice = c.req.query('maxPrice') ? Number(c.req.query('maxPrice')) : undefined;
+
   const listings = await db
     .selectFrom('listings')
     .selectAll()
     .where('status', '=', 'active')
+    .$if(Boolean(species), (qb) => qb.where('species_code', '=', species!))
+    .$if(Boolean(category), (qb) => qb.where('category', '=', category!))
+    .$if(maxPrice !== undefined && Number.isFinite(maxPrice), (qb) =>
+      qb.where('asking_price_minor', '<=', toMinorUnits(maxPrice!))
+    )
     .orderBy('created_at', 'desc')
     .limit(100)
     .execute();
+
+  const filtered = q
+    ? listings.filter((l) => `${l.title} ${l.description} ${l.location_name}`.toLowerCase().includes(q))
+    : listings;
+
   return c.json({
-    listings: listings.map((l) => ({
+    listings: filtered.map((l) => ({
       ...l,
       askingPriceEtb: fromMinorUnits(Number(l.asking_price_minor)),
     })),
@@ -108,190 +123,101 @@ ecosystemRoutes.post('/marketplace/orders', authMiddleware, async (c) => {
   return c.json({ order }, 201);
 });
 
-// IoT Sensor Hub
-ecosystemRoutes.get('/iot/devices', authMiddleware, async (c) => {
+ecosystemRoutes.patch('/marketplace/orders/:id/status', authMiddleware, async (c) => {
   const db = c.get('db');
   const user = c.get('user')!;
-  const devices = await db
-    .selectFrom('devices')
-    .select(['id', 'farm_id', 'device_code', 'name', 'status', 'last_seen_at', 'created_at'])
-    .where('owner_id', '=', user.sub)
-    .execute();
-  return c.json({ devices });
-});
-
-ecosystemRoutes.post('/iot/devices', authMiddleware, async (c) => {
-  const db = c.get('db');
-  const user = c.get('user')!;
-  const body = (await c.req.json()) as { farmId: string; name: string; deviceCode: string };
-  if (!body.farmId || !body.name || !body.deviceCode) {
-    return c.json({ error: 'farmId, name, and deviceCode are required' }, 400);
+  const body = (await c.req.json()) as { status: 'accepted' | 'paid' | 'fulfilled' | 'completed' | 'cancelled' };
+  const allowed = ['accepted', 'paid', 'fulfilled', 'completed', 'cancelled'];
+  if (!allowed.includes(body.status)) {
+    return c.json({ error: 'Invalid order status' }, 400);
   }
-  const farm = await db.selectFrom('farms').select(['id', 'owner_id']).where('id', '=', body.farmId).executeTakeFirst();
-  if (!farm || farm.owner_id !== user.sub) return c.json({ error: 'Forbidden' }, 403);
-
-  const apiKey = `ethio_iot_${crypto.randomUUID().replace(/-/g, '')}`;
-  const hashBuf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(apiKey));
-  const apiKeyHash = Array.from(new Uint8Array(hashBuf)).map((b) => b.toString(16).padStart(2, '0')).join('');
-
-  const device = await db
-    .insertInto('devices')
-    .values({
-      farm_id: body.farmId,
-      owner_id: user.sub,
-      device_code: body.deviceCode,
-      name: body.name,
-      api_key_hash: apiKeyHash,
-      status: 'active',
-    })
-    .returning(['id', 'farm_id', 'device_code', 'name', 'status'])
-    .executeTakeFirstOrThrow();
-
-  return c.json({ device, apiKeyOnce: apiKey }, 201);
-});
-
-ecosystemRoutes.get('/iot/readings', authMiddleware, async (c) => {
-  const db = c.get('db');
-  const user = c.get('user')!;
-  const readings = await db
-    .selectFrom('sensor_readings')
-    .innerJoin('devices', 'devices.id', 'sensor_readings.device_id')
-    .select([
-      'sensor_readings.id',
-      'sensor_readings.device_id',
-      'devices.name as device_name',
-      'sensor_readings.sensor_type',
-      'sensor_readings.value',
-      'sensor_readings.unit',
-      'sensor_readings.recorded_at',
-    ])
-    .where('devices.owner_id', '=', user.sub)
-    .orderBy('sensor_readings.recorded_at', 'desc')
-    .limit(50)
-    .execute();
-  return c.json({ readings });
-});
-
-ecosystemRoutes.post('/iot/readings', zValidator('json', iotReadingSchema), async (c) => {
-  const db = c.get('db');
-  const apiKey = c.req.header('x-device-api-key');
-  if (!apiKey) return c.json({ error: 'x-device-api-key header required' }, 401);
-
-  const hashBuf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(apiKey));
-  const apiKeyHash = Array.from(new Uint8Array(hashBuf)).map((b) => b.toString(16).padStart(2, '0')).join('');
-  const body = c.req.valid('json');
-
-  const device = await db
-    .selectFrom('devices')
-    .select(['id', 'farm_id', 'api_key_hash'])
-    .where('id', '=', body.deviceId)
-    .executeTakeFirst();
-
-  if (!device || device.api_key_hash !== apiKeyHash) {
-    return c.json({ error: 'Invalid device credentials' }, 401);
+  const order = await db.selectFrom('orders').selectAll().where('id', '=', c.req.param('id') ?? '').executeTakeFirst();
+  if (!order) return c.json({ error: 'Order not found' }, 404);
+  if (order.buyer_id !== user.sub && order.seller_id !== user.sub) {
+    return c.json({ error: 'Forbidden' }, 403);
+  }
+  if ((body.status === 'accepted' || body.status === 'fulfilled') && order.seller_id !== user.sub) {
+    return c.json({ error: 'Only seller can accept or fulfill an order' }, 403);
   }
 
-  const reading = await db
-    .insertInto('sensor_readings')
-    .values({
-      device_id: device.id,
-      farm_id: device.farm_id,
-      sensor_type: body.sensorType,
-      value: body.value,
-      unit: body.unit,
-      recorded_at: body.recordedAt ? new Date(body.recordedAt) : new Date(),
-    })
+  const updated = await db
+    .updateTable('orders')
+    .set({ status: body.status, updated_at: new Date() })
+    .where('id', '=', order.id)
     .returningAll()
     .executeTakeFirstOrThrow();
 
-  await db.updateTable('devices').set({ last_seen_at: new Date() }).where('id', '=', device.id).execute();
-
-  return c.json({ reading }, 201);
+  return c.json({ order: updated });
 });
 
-// Extension Field Visits
-ecosystemRoutes.get(
-  '/extension/visits',
-  authMiddleware,
-  requireRole('extension_worker', 'kebele_officer', 'woreda_admin', 'zone_admin', 'regional_admin', 'federal_admin'),
-  async (c) => {
-    const db = c.get('db');
-    const user = c.get('user')!;
-    const visits = await db
-      .selectFrom('field_visits')
-      .selectAll()
-      .where('extension_worker_id', '=', user.sub)
-      .orderBy('visited_at', 'desc')
-      .limit(50)
-      .execute();
-    return c.json({ visits });
+ecosystemRoutes.post('/marketplace/reviews', authMiddleware, async (c) => {
+  const db = c.get('db');
+  const user = c.get('user')!;
+  const body = (await c.req.json()) as { orderId: string; rating: number; comment?: string };
+  if (!body.orderId || !body.rating || body.rating < 1 || body.rating > 5) {
+    return c.json({ error: 'orderId and rating (1-5) are required' }, 400);
   }
-);
+  const order = await db.selectFrom('orders').selectAll().where('id', '=', body.orderId).executeTakeFirst();
+  if (!order) return c.json({ error: 'Order not found' }, 404);
+  if (order.buyer_id !== user.sub) return c.json({ error: 'Only the buyer can review this order' }, 403);
 
-ecosystemRoutes.post(
-  '/extension/visits',
-  authMiddleware,
-  requireRole('extension_worker', 'kebele_officer', 'woreda_admin'),
-  async (c) => {
-    const db = c.get('db');
-    const user = c.get('user')!;
-    const body = (await c.req.json()) as {
-      farmId: string;
-      purpose: string;
-      observations: string;
-      recommendations?: string;
-      latitude?: number;
-      longitude?: number;
-      gpsAccuracyMeters?: number;
-    };
-    if (!body.farmId || !body.purpose || !body.observations) {
-      return c.json({ error: 'farmId, purpose, and observations are required' }, 400);
-    }
-    const visit = await db
-      .insertInto('field_visits')
-      .values({
-        extension_worker_id: user.sub,
-        farm_id: body.farmId,
-        purpose: body.purpose,
-        observations: body.observations,
-        recommendations: body.recommendations ?? null,
-        latitude: body.latitude ?? null,
-        longitude: body.longitude ?? null,
-        gps_accuracy_meters: body.gpsAccuracyMeters ?? null,
-      })
-      .returningAll()
-      .executeTakeFirstOrThrow();
-
-    return c.json({ visit }, 201);
-  }
-);
-
-// Climate / Weather Adapter (Open-Meteo)
-ecosystemRoutes.get('/weather', async (c) => {
-  const lat = Number(c.req.query('lat') ?? 9.03); // Addis Ababa default
-  const lon = Number(c.req.query('lon') ?? 38.74);
-  try {
-    const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current=temperature_2m,relative_humidity_2m,precipitation&daily=temperature_2m_max,precipitation_sum&timezone=Africa%2FAddis_Ababa`;
-    const res = await fetch(url);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
-    return c.json({
-      source: 'Open-Meteo (open-meteo.com)',
-      available: true,
-      observedAt: new Date().toISOString(),
-      data,
-    });
-  } catch {
-    return c.json({
-      source: 'Open-Meteo',
-      available: false,
-      observedAt: new Date().toISOString(),
-      limitation: 'External weather service unreachable from current environment.',
-    });
-  }
+  const review = await db
+    .insertInto('reviews')
+    .values({
+      order_id: order.id,
+      listing_id: order.listing_id,
+      reviewer_id: user.sub,
+      seller_id: order.seller_id,
+      rating: body.rating,
+      comment: body.comment ?? null,
+    })
+    .returningAll()
+    .executeTakeFirstOrThrow();
+  return c.json({ review }, 201);
 });
 
-// Offline Sync Batch Endpoint (Idempotent)
+ecosystemRoutes.post('/marketplace/disputes', authMiddleware, async (c) => {
+  const db = c.get('db');
+  const user = c.get('user')!;
+  const body = (await c.req.json()) as { orderId: string; reason: string };
+  if (!body.orderId || !body.reason) return c.json({ error: 'orderId and reason are required' }, 400);
+  const order = await db.selectFrom('orders').selectAll().where('id', '=', body.orderId).executeTakeFirst();
+  if (!order) return c.json({ error: 'Order not found' }, 404);
+  if (order.buyer_id !== user.sub && order.seller_id !== user.sub) return c.json({ error: 'Forbidden' }, 403);
+
+  const dispute = await db
+    .insertInto('disputes')
+    .values({
+      order_id: order.id,
+      raised_by: user.sub,
+      reason: body.reason,
+      status: 'open',
+    })
+    .returningAll()
+    .executeTakeFirstOrThrow();
+  return c.json({ dispute }, 201);
+});
+
+ecosystemRoutes.post('/marketplace/listings/:id/report', authMiddleware, async (c) => {
+  const db = c.get('db');
+  const user = c.get('user')!;
+  const body = (await c.req.json()) as { reason: string };
+  if (!body.reason) return c.json({ error: 'reason is required' }, 400);
+
+  const report = await db
+    .insertInto('listing_reports')
+    .values({
+      listing_id: c.req.param('id') ?? '',
+      reported_by: user.sub,
+      reason: body.reason,
+      status: 'open',
+    })
+    .returningAll()
+    .executeTakeFirstOrThrow();
+  return c.json({ report }, 201);
+});
+
+// Offline Sync Batch Endpoint (Idempotent + Conflict Detection + Sync Logs)
 ecosystemRoutes.post('/sync/batch', authMiddleware, zValidator('json', syncBatchSchema), async (c) => {
   const db = c.get('db');
   const user = c.get('user')!;
@@ -299,7 +225,7 @@ ecosystemRoutes.post('/sync/batch', authMiddleware, zValidator('json', syncBatch
 
   const applied: string[] = [];
   const duplicates: string[] = [];
-  const conflicts: Array<{ operationId: string; reason: string }> = [];
+  const conflicts: Array<{ operationId: string; reason: string; serverState?: Record<string, unknown> }> = [];
   const failed: Array<{ operationId: string; error: string }> = [];
 
   for (const op of body.operations) {
@@ -314,22 +240,143 @@ ecosystemRoutes.post('/sync/batch', authMiddleware, zValidator('json', syncBatch
       continue;
     }
 
+    // Conflict check: version mismatch on updates or concurrent financial/clinical edits
+    if (op.operationType === 'update' && op.expectedVersion !== undefined) {
+      if (op.entityType === 'animal') {
+        const serverAnimal = await db
+          .selectFrom('animals')
+          .selectAll()
+          .where('id', '=', op.entityId)
+          .where('owner_id', '=', user.sub)
+          .executeTakeFirst();
+        if (serverAnimal && serverAnimal.version !== op.expectedVersion) {
+          const reason = `Version conflict: expected v${op.expectedVersion}, server is v${serverAnimal.version}`;
+          await db
+            .insertInto('sync_conflicts')
+            .values({
+              operation_id: op.id,
+              user_id: user.sub,
+              device_id: body.deviceId,
+              entity_type: op.entityType,
+              entity_id: op.entityId,
+              local_payload: JSON.stringify(op.payload) as unknown as Record<string, unknown>,
+              server_payload: JSON.stringify(serverAnimal) as unknown as Record<string, unknown>,
+              reason,
+              status: 'open',
+            })
+            .execute();
+          conflicts.push({ operationId: op.id, reason, serverState: serverAnimal as unknown as Record<string, unknown> });
+          continue;
+        }
+      } else if (op.entityType === 'transaction' || op.entityType === 'disease_report') {
+        const reason = `Concurrent modification on ${op.entityType} requires manual conflict resolution`;
+        await db
+          .insertInto('sync_conflicts')
+          .values({
+            operation_id: op.id,
+            user_id: user.sub,
+            device_id: body.deviceId,
+            entity_type: op.entityType,
+            entity_id: op.entityId,
+            local_payload: JSON.stringify(op.payload) as unknown as Record<string, unknown>,
+            server_payload: JSON.stringify({ entityId: op.entityId }) as unknown as Record<string, unknown>,
+            reason,
+            status: 'open',
+          })
+          .execute();
+        conflicts.push({ operationId: op.id, reason });
+        continue;
+      }
+    }
+
     try {
-      await db
-        .insertInto('sync_operations')
-        .values({
-          id: op.id,
-          idempotency_key: op.idempotencyKey,
-          device_id: body.deviceId,
-          user_id: user.sub,
-          entity_type: op.entityType,
-          entity_id: op.entityId,
-          operation_type: op.operationType,
-          payload: op.payload,
-          status: 'applied',
-          created_at: new Date(op.createdAt),
-        })
-        .execute();
+      await db.transaction().execute(async (trx) => {
+        if (op.operationType === 'create' && op.entityType === 'animal') {
+          const p = op.payload as {
+            farmId?: string;
+            species?: string;
+            breedCode?: string;
+            tagNumber?: string;
+            name?: string;
+            sex?: string;
+            weightKg?: number;
+          };
+          if (p.farmId && p.species && p.tagNumber) {
+            const farm = await trx
+              .selectFrom('farms')
+              .select(['id', 'owner_id'])
+              .where('id', '=', p.farmId)
+              .executeTakeFirst();
+            if (!farm || farm.owner_id !== user.sub) {
+              throw new Error('Forbidden: farm not owned by user');
+            }
+            const qrCode = `ETHIO-${p.species.toUpperCase().slice(0, 3)}-${op.entityId.slice(0, 8).toUpperCase()}`;
+            await trx
+              .insertInto('animals')
+              .values({
+                id: op.entityId,
+                farm_id: p.farmId,
+                owner_id: user.sub,
+                species_code: p.species,
+                breed_code: p.breedCode ?? null,
+                tag_number: p.tagNumber,
+                qr_code: qrCode,
+                name: p.name ?? null,
+                sex: p.sex ?? 'unknown',
+                weight_kg: p.weightKg ?? null,
+                status: 'active',
+                acquisition_type: 'born_on_farm',
+                metadata: JSON.stringify({}) as unknown as Record<string, unknown>,
+              })
+              .onConflict((oc) => oc.column('id').doNothing())
+              .execute();
+          }
+        } else if (op.operationType === 'update' && op.entityType === 'animal') {
+          const p = op.payload as { weightKg?: number; name?: string };
+          await trx
+            .updateTable('animals')
+            .set({
+              weight_kg: p.weightKg,
+              name: p.name,
+              version: (op.expectedVersion ?? 1) + 1,
+              updated_at: new Date(),
+            })
+            .where('id', '=', op.entityId)
+            .where('owner_id', '=', user.sub)
+            .execute();
+        } else if (op.operationType === 'create' && op.entityType === 'farm') {
+          const p = op.payload as { name?: string; farmType?: string; localityName?: string };
+          if (p.name && p.farmType) {
+            await trx
+              .insertInto('farms')
+              .values({
+                id: op.entityId,
+                owner_id: user.sub,
+                name: p.name,
+                farm_type: p.farmType,
+                locality_name: p.localityName ?? null,
+              })
+              .onConflict((oc) => oc.column('id').doNothing())
+              .execute();
+          }
+        }
+
+        await trx
+          .insertInto('sync_operations')
+          .values({
+            id: op.id,
+            idempotency_key: op.idempotencyKey,
+            device_id: body.deviceId,
+            user_id: user.sub,
+            entity_type: op.entityType,
+            entity_id: op.entityId,
+            operation_type: op.operationType,
+            payload: JSON.stringify(op.payload) as unknown as Record<string, unknown>,
+            status: 'applied',
+            created_at: new Date(op.createdAt),
+          })
+          .execute();
+      });
       applied.push(op.id);
     } catch (err) {
       failed.push({
@@ -339,29 +386,67 @@ ecosystemRoutes.post('/sync/batch', authMiddleware, zValidator('json', syncBatch
     }
   }
 
+  await db
+    .insertInto('synchronization_logs')
+    .values({
+      user_id: user.sub,
+      device_id: body.deviceId,
+      applied_count: applied.length,
+      duplicate_count: duplicates.length,
+      conflict_count: conflicts.length,
+      failed_count: failed.length,
+    })
+    .execute();
+
   return c.json({ applied, duplicates, conflicts, failed });
 });
 
-// Government / Admin Overview
-ecosystemRoutes.get(
-  '/admin/overview',
+ecosystemRoutes.get('/sync/conflicts', authMiddleware, async (c) => {
+  const db = c.get('db');
+  const user = c.get('user')!;
+  const conflicts = await db
+    .selectFrom('sync_conflicts')
+    .selectAll()
+    .where('user_id', '=', user.sub)
+    .orderBy('created_at', 'desc')
+    .execute();
+  return c.json({ conflicts });
+});
+
+ecosystemRoutes.post(
+  '/sync/conflicts/:id/resolve',
   authMiddleware,
-  requireRole('federal_admin', 'regional_admin', 'zone_admin', 'woreda_admin', 'kebele_officer'),
+  zValidator('json', resolveConflictSchema),
   async (c) => {
     const db = c.get('db');
-    const [farms, animals, reports, passports] = await Promise.all([
-      db.selectFrom('farms').select(db.fn.countAll().as('count')).executeTakeFirst(),
-      db.selectFrom('animals').select(db.fn.countAll().as('count')).executeTakeFirst(),
-      db.selectFrom('disease_reports').select(db.fn.countAll().as('count')).executeTakeFirst(),
-      db.selectFrom('credit_passports').select(db.fn.countAll().as('count')).executeTakeFirst(),
-    ]);
-    return c.json({
-      stats: {
-        totalFarms: Number(farms?.count ?? 0),
-        totalAnimals: Number(animals?.count ?? 0),
-        totalDiseaseReports: Number(reports?.count ?? 0),
-        totalCreditPassports: Number(passports?.count ?? 0),
-      },
-    });
+    const user = c.get('user')!;
+    const body = c.req.valid('json');
+    const updated = await db
+      .updateTable('sync_conflicts')
+      .set({
+        status: body.resolution,
+        resolved_by: user.sub,
+        resolved_at: new Date(),
+      })
+      .where('id', '=', c.req.param('id') ?? '')
+      .where('user_id', '=', user.sub)
+      .returningAll()
+      .executeTakeFirst();
+
+    if (!updated) return c.json({ error: 'Conflict not found' }, 404);
+    return c.json({ conflict: updated });
   }
 );
+
+ecosystemRoutes.get('/sync/history', authMiddleware, async (c) => {
+  const db = c.get('db');
+  const user = c.get('user')!;
+  const logs = await db
+    .selectFrom('synchronization_logs')
+    .selectAll()
+    .where('user_id', '=', user.sub)
+    .orderBy('synced_at', 'desc')
+    .limit(30)
+    .execute();
+  return c.json({ logs });
+});

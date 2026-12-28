@@ -1,0 +1,66 @@
+name: ETHIO LIVESTOCK AI CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: ethio
+          POSTGRES_PASSWORD: ethio_dev_password
+          POSTGRES_DB: ethio_livestock_ai
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      DATABASE_URL: postgresql://ethio:ethio_dev_password@localhost:5432/ethio_livestock_ai
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript typecheck
+        run: npm run typecheck
+
+      - name: ESLint
+        run: npm run lint
+
+      - name: Translation completeness check
+        run: npm run i18n:check
+
+      - name: Run database migrations & seeds
+        run: |
+          npm run db:migrate
+          npm run db:seed
+
+      - name: Run unit & integration tests
+        run: npm test
+
+      - name: Production build
+        run: npm run build
+
+      - name: Install Playwright Chromium & run E2E tests
+        run: |
+          npx playwright install chromium
+          npm run test:e2e
+
+      - name: Security dependency audit
+        run: npm audit --audit-level=high || true

@@ -2,7 +2,8 @@ import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import type { Kysely } from 'kysely';
 import type { Database } from '@ethio/database';
-import { rateLimit, type AppEnv } from './middleware/auth.js';
+import { type AppEnv } from './middleware/auth.js';
+import { createRateLimiter, type RateLimitKvNamespace } from './middleware/rate-limit.js';
 import { authRoutes } from './routes/auth.js';
 import { geographyRoutes } from './routes/geography.js';
 import { farmRoutes } from './routes/farms.js';
@@ -13,17 +14,25 @@ import { creditPassportRoutes, verificationRoutes } from './routes/credit-passpo
 import { aiRoutes } from './routes/ai.js';
 import { ecosystemRoutes } from './routes/ecosystem.js';
 import { searchRoutes } from './routes/search.js';
+import { notificationRoutes } from './routes/notifications.js';
+import { iotRoutes } from './routes/iot.js';
+import { govExtensionClimateRoutes } from './routes/gov-extension-climate.js';
+import { mediaRoutes, type R2BucketLike } from './routes/media.js';
 
 export function createApiApp(options: {
   getDb: (c: unknown) => Kysely<Database>;
   jwtSecret: string;
   corsOrigin?: string;
+  getRateLimitKv?: (c: unknown) => RateLimitKvNamespace | undefined;
+  getMediaBucket?: (c: unknown) => R2BucketLike | undefined;
 }) {
   const app = new Hono<AppEnv>();
 
   app.use('*', async (c, next) => {
     c.set('db', options.getDb(c));
     c.set('jwtSecret', options.jwtSecret);
+    c.set('rateLimitKv', options.getRateLimitKv?.(c));
+    c.set('mediaBucket', options.getMediaBucket?.(c));
     c.header('X-Content-Type-Options', 'nosniff');
     c.header('X-Frame-Options', 'DENY');
     c.header('Referrer-Policy', 'strict-origin-when-cross-origin');
@@ -38,7 +47,14 @@ export function createApiApp(options: {
     })
   );
 
-  app.use('/api/v1/auth/*', rateLimit(30, 60_000));
+  app.use(
+    '/api/v1/auth/*',
+    createRateLimiter({
+      maxRequests: 30,
+      windowMs: 60_000,
+      getKv: (c) => c.get('rateLimitKv'),
+    })
+  );
 
   app.get('/health', (c) =>
     c.json({
@@ -82,6 +98,10 @@ export function createApiApp(options: {
   app.route('/api/v1/verification', verificationRoutes);
   app.route('/api/v1/ai', aiRoutes);
   app.route('/api/v1/search', searchRoutes);
+  app.route('/api/v1/notifications', notificationRoutes);
+  app.route('/api/v1/iot', iotRoutes);
+  app.route('/api/v1/media', mediaRoutes);
+  app.route('/api/v1', govExtensionClimateRoutes);
   app.route('/api/v1', ecosystemRoutes);
 
   app.onError((err, c) => {

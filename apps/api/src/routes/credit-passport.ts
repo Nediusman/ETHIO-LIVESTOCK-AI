@@ -24,6 +24,9 @@ async function getSigningKeys(): Promise<Ed25519KeyPairJwk> {
       publicKeyJwk: JSON.parse(pubEnv) as JsonWebKey,
     };
   }
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('SIGNING_PRIVATE_KEY_JWK and SIGNING_PUBLIC_KEY_JWK must be configured in production');
+  }
   if (!cachedDevKeyPair) {
     cachedDevKeyPair = await generateEd25519KeyPair(`ethio-dev-${crypto.randomUUID().slice(0, 8)}`);
   }
@@ -180,6 +183,94 @@ creditPassportRoutes.post('/:id/revoke', authMiddleware, async (c) => {
   return c.json({ passport: updated });
 });
 
+creditPassportRoutes.get('/:id/shares', authMiddleware, async (c) => {
+  const db = c.get('db');
+  const user = c.get('user')!;
+  const shares = await db
+    .selectFrom('passport_sharing_permissions')
+    .selectAll()
+    .where('passport_id', '=', c.req.param('id') ?? '')
+    .where('farmer_id', '=', user.sub)
+    .orderBy('created_at', 'desc')
+    .execute();
+  return c.json({ shares });
+});
+
+creditPassportRoutes.post('/:id/share', authMiddleware, async (c) => {
+  const db = c.get('db');
+  const user = c.get('user')!;
+  const passportId = c.req.param('id') ?? '';
+  const body = (await c.req.json()) as {
+    recipientName: string;
+    recipientType: 'bank' | 'mfi' | 'cooperative' | 'government' | 'other';
+    purpose: string;
+    allowedFields?: string[];
+    validityDays?: number;
+  };
+  if (!body.recipientName || !body.recipientType || !body.purpose) {
+    return c.json({ error: 'recipientName, recipientType, and purpose are required' }, 400);
+  }
+
+  const passport = await db
+    .selectFrom('credit_passports')
+    .select(['id', 'farmer_id'])
+    .where('id', '=', passportId)
+    .executeTakeFirst();
+  if (!passport) return c.json({ error: 'Passport not found' }, 404);
+  if (passport.farmer_id !== user.sub) return c.json({ error: 'Forbidden' }, 403);
+
+  const share = await db
+    .insertInto('passport_sharing_permissions')
+    .values({
+      passport_id: passportId,
+      farmer_id: user.sub,
+      recipient_name: body.recipientName,
+      recipient_type: body.recipientType,
+      purpose: body.purpose,
+      allowed_fields: JSON.stringify(body.allowedFields ?? ['farm', 'livestockSummary', 'financialSummaryEtb']) as unknown as string[],
+      expires_at: new Date(Date.now() + (body.validityDays ?? 30) * 86_400_000),
+    })
+    .returningAll()
+    .executeTakeFirstOrThrow();
+
+  return c.json({ share }, 201);
+});
+
+creditPassportRoutes.post('/shares/:shareId/withdraw', authMiddleware, async (c) => {
+  const db = c.get('db');
+  const user = c.get('user')!;
+  const updated = await db
+    .updateTable('passport_sharing_permissions')
+    .set({ withdrawn_at: new Date() })
+    .where('id', '=', c.req.param('shareId') ?? '')
+    .where('farmer_id', '=', user.sub)
+    .returningAll()
+    .executeTakeFirst();
+
+  if (!updated) return c.json({ error: 'Sharing permission not found' }, 404);
+  return c.json({ share: updated });
+});
+
+creditPassportRoutes.get('/:id/access-logs', authMiddleware, async (c) => {
+  const db = c.get('db');
+  const user = c.get('user')!;
+  const passport = await db
+    .selectFrom('credit_passports')
+    .select(['id', 'farmer_id'])
+    .where('id', '=', c.req.param('id') ?? '')
+    .executeTakeFirst();
+  if (!passport) return c.json({ error: 'Passport not found' }, 404);
+  if (passport.farmer_id !== user.sub) return c.json({ error: 'Forbidden' }, 403);
+
+  const logs = await db
+    .selectFrom('passport_access_logs')
+    .selectAll()
+    .where('passport_id', '=', passport.id)
+    .orderBy('accessed_at', 'desc')
+    .execute();
+  return c.json({ logs });
+});
+
 export const verificationRoutes = new Hono<AppEnv>();
 
 verificationRoutes.get('/keys', async (c) => {
@@ -239,6 +330,28 @@ verificationRoutes.get('/passport/:code', async (c) => {
     })
     .execute();
 
+  await db
+    .insertInto('passport_access_logs')
+    .values({
+      passport_id: passport.id,
+      accessor_type: 'public_qr',
+      accessor_id: c.req.header('CF-Connecting-IP') ?? 'local',
+      purpose: 'Public QR Verification',
+    })
+    .execute();
+
+  const p = passport.payload as Record<string, unknown>;
+  const publicSafeSummary = {
+    passportCode: p.passportCode,
+    schemaVersion: p.schemaVersion,
+    identityVerified: p.identityVerified,
+    livestockSummary: p.livestockSummary,
+    financialSummaryEtb: p.financialSummaryEtb,
+    issuedAt: p.issuedAt,
+    expiresAt: p.expiresAt,
+    disclaimer: p.disclaimer,
+  };
+
   return c.json({
     authentic,
     status: passport.status,
@@ -247,6 +360,6 @@ verificationRoutes.get('/passport/:code', async (c) => {
     reason,
     canonicalHash: passport.canonical_hash,
     keyId: passport.key_id,
-    publicSummary: passport.payload,
+    publicSummary: publicSafeSummary,
   });
 });

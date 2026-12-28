@@ -1,6 +1,8 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createDbFromConnectionString } from '@ethio/database';
 import { createApiApp } from '../../apps/api/src/app.js';
+import { signJwt } from '../../apps/api/src/lib/jwt.js';
+import { createRateLimiter } from '../../apps/api/src/middleware/rate-limit.js';
 
 const DATABASE_URL =
   process.env.DATABASE_URL ?? 'postgresql://ethio:ethio_dev_password@localhost:5433/ethio_livestock_ai';
@@ -324,5 +326,128 @@ describe('ETHIO LIVESTOCK AI — Full API & Security Integration Tests', () => {
     expect(searchRes.status).toBe(200);
     const searchJson = (await searchRes.json()) as { totalResults: number };
     expect(searchJson.totalResults).toBeGreaterThan(0);
+  });
+
+  it('enforces cross-tenant isolation across livestock, finance, credit passports, and admin RBAC', async () => {
+    // Farmer B cannot register an animal, transaction, invoice, or passport on Farmer A's farm
+    const crossAnimal = await app.request('/api/v1/livestock/animals', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${farmerBToken}` },
+      body: JSON.stringify({
+        farmId: farmAId,
+        species: 'cattle',
+        tagNumber: `CROSS-${suffix}`,
+        sex: 'male',
+      }),
+    });
+    expect(crossAnimal.status).toBe(403);
+
+    const crossTx = await app.request('/api/v1/finance/transactions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${farmerBToken}` },
+      body: JSON.stringify({
+        farmId: farmAId,
+        type: 'expense',
+        category: 'feed',
+        amount: 500,
+        description: 'Unauthorized cross-tenant expense',
+      }),
+    });
+    expect(crossTx.status).toBe(403);
+
+    const crossPassport = await app.request('/api/v1/credit-passports/issue', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${farmerBToken}` },
+      body: JSON.stringify({
+        farmId: farmAId,
+        consentGranted: true,
+      }),
+    });
+    expect(crossPassport.status).toBe(403);
+
+    // Farmer and Veterinarian cannot access government admin overview
+    const farmerAdmin = await app.request('/api/v1/admin/overview', {
+      headers: { Authorization: `Bearer ${farmerAToken}` },
+    });
+    expect(farmerAdmin.status).toBe(403);
+
+    const vetAdmin = await app.request('/api/v1/admin/overview', {
+      headers: { Authorization: `Bearer ${vetToken}` },
+    });
+    expect(vetAdmin.status).toBe(403);
+  });
+
+  it('rejects invalid, expired, and revoked sessions while accepting valid sessions', async () => {
+    // 1. Valid session works
+    const meValid = await app.request('/api/v1/auth/me', {
+      headers: { Authorization: `Bearer ${farmerBToken}` },
+    });
+    expect(meValid.status).toBe(200);
+
+    // 2. Invalid / malformed token rejected
+    const meInvalid = await app.request('/api/v1/auth/me', {
+      headers: { Authorization: 'Bearer invalid.jwt.token' },
+    });
+    expect(meInvalid.status).toBe(401);
+
+    // 3. Expired JWT rejected
+    const expiredJwt = await signJwt(
+      { sub: '00000000-0000-0000-0000-000000000000', roles: ['farmer'], lang: 'en' },
+      'integration-test-jwt-secret-minimum-32-chars',
+      -60
+    );
+    const meExpired = await app.request('/api/v1/auth/me', {
+      headers: { Authorization: `Bearer ${expiredJwt}` },
+    });
+    expect(meExpired.status).toBe(401);
+
+    // 4. Logout revokes session in PostgreSQL `sessions` table -> subsequent use returns 401
+    const logoutRes = await app.request('/api/v1/auth/logout', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${farmerBToken}` },
+    });
+    expect(logoutRes.status).toBe(200);
+
+    const meRevoked = await app.request('/api/v1/auth/me', {
+      headers: { Authorization: `Bearer ${farmerBToken}` },
+    });
+    expect(meRevoked.status).toBe(401);
+  });
+
+  it('supports Cloudflare KV rate limiting and safe fallback when KV throws', async () => {
+    const kvStore = new Map<string, string>();
+    const mockKv = {
+      get: async (k: string) => kvStore.get(k) ?? null,
+      put: async (k: string, v: string) => {
+        kvStore.set(k, v);
+      },
+    };
+    const limiter = createRateLimiter({ maxRequests: 2, windowMs: 60_000, getKv: () => mockKv });
+    const brokenKvLimiter = createRateLimiter({
+      maxRequests: 5,
+      windowMs: 60_000,
+      getKv: () => ({
+        get: async () => {
+          throw new Error('KV unavailable');
+        },
+        put: async () => {
+          throw new Error('KV unavailable');
+        },
+      }),
+    });
+
+    const testApp = createApiApp({
+      getDb: () => db,
+      jwtSecret: 'integration-test-jwt-secret-minimum-32-chars',
+    });
+    testApp.use('/limited', limiter);
+    testApp.get('/limited', (c) => c.json({ ok: true }));
+    testApp.use('/fallback', brokenKvLimiter);
+    testApp.get('/fallback', (c) => c.json({ ok: true }));
+
+    expect((await testApp.request('/limited')).status).toBe(200);
+    expect((await testApp.request('/limited')).status).toBe(200);
+    expect((await testApp.request('/limited')).status).toBe(429);
+    expect((await testApp.request('/fallback')).status).toBe(200);
   });
 });

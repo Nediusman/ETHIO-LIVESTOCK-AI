@@ -38,8 +38,26 @@ export class EthioOfflineDB extends Dexie {
       mutations: 'id, idempotencyKey, entityType, entityId, status, createdAt',
       cache: 'key, entityType, entityId, updatedAt',
     });
+    this.version(2).stores({
+      mutations: 'id, idempotencyKey, userId, entityType, entityId, status, createdAt',
+      cache: 'key, entityType, entityId, updatedAt',
+    });
   }
 }
+
+const ENTITY_SYNC_PRIORITY: Record<string, number> = {
+  farm: 1,
+  animal: 2,
+  batch: 2,
+  production: 3,
+  animal_event: 3,
+  breeding: 3,
+  mortality: 3,
+  vaccination: 3,
+  disease_report: 3,
+  field_visit: 3,
+  transaction: 4,
+};
 
 export function getOrCreateDeviceId(): string {
   if (typeof localStorage === 'undefined') return 'server-device';
@@ -90,10 +108,17 @@ export interface SyncTransportResult {
 
 export async function flushOfflineQueue(
   db: EthioOfflineDB,
-  sendBatch: (deviceId: string, ops: OfflineMutation[]) => Promise<SyncTransportResult>
+  sendBatch: (deviceId: string, ops: OfflineMutation[]) => Promise<SyncTransportResult>,
+  userId?: string
 ): Promise<SyncTransportResult> {
   const pending = await db.mutations.where('status').anyOf(['pending', 'failed']).sortBy('createdAt');
-  const eligible = pending.filter((op) => op.retryCount < 5);
+  const eligible = pending
+    .filter((op) => (!userId || op.userId === userId) && op.retryCount < 5)
+    .sort((a, b) => {
+      const pa = ENTITY_SYNC_PRIORITY[a.entityType] ?? 9;
+      const pb = ENTITY_SYNC_PRIORITY[b.entityType] ?? 9;
+      return pa !== pb ? pa - pb : a.createdAt.localeCompare(b.createdAt);
+    });
   if (eligible.length === 0) {
     return { applied: [], duplicates: [], conflicts: [], failed: [] };
   }
@@ -141,7 +166,15 @@ export async function flushOfflineQueue(
   }
 }
 
-export async function clearOfflineSessionData(db: EthioOfflineDB): Promise<void> {
-  await db.mutations.where('status').equals('synced').delete();
+export async function clearOfflineSessionData(db: EthioOfflineDB, userId?: string): Promise<void> {
+  if (userId) {
+    await db.mutations.where('userId').equals(userId).and((m) => m.status === 'synced').delete();
+  } else {
+    await db.mutations.where('status').equals('synced').delete();
+  }
   await db.cache.clear();
+}
+
+export async function getUserOfflineMutations(db: EthioOfflineDB, userId: string): Promise<OfflineMutation[]> {
+  return db.mutations.where('userId').equals(userId).reverse().sortBy('createdAt');
 }

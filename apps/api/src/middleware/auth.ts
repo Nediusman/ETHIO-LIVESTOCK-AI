@@ -2,26 +2,36 @@ import type { Context, Next } from 'hono';
 import type { Kysely } from 'kysely';
 import type { Database } from '@ethio/database';
 import type { UserRole } from '@ethio/shared';
-import { verifyJwt, type JwtPayload } from '../lib/jwt.js';
+import { hashSessionToken, verifyJwt, type JwtPayload } from '../lib/jwt.js';
+import type { RateLimitKvNamespace } from './rate-limit.js';
+import type { R2BucketLike } from '../routes/media.js';
 
 export interface AppEnv {
   Variables: {
     db: Kysely<Database>;
     user?: JwtPayload;
+    sessionToken?: string;
     jwtSecret: string;
+    rateLimitKv?: RateLimitKvNamespace;
+    mediaBucket?: R2BucketLike;
   };
 }
 
-export async function authMiddleware(c: Context<AppEnv>, next: Next): Promise<Response | void> {
+export function extractAuthToken(c: Context): string | undefined {
   const authHeader = c.req.header('Authorization');
-  const cookieHeader = c.req.header('Cookie');
-  let token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
-
-  if (!token && cookieHeader) {
-    const match = cookieHeader.match(/(?:^|;\s*)ethio_session=([^;]+)/);
-    if (match) token = decodeURIComponent(match[1]);
+  if (authHeader?.startsWith('Bearer ')) {
+    return authHeader.slice(7).trim();
   }
+  const cookieHeader = c.req.header('Cookie');
+  if (cookieHeader) {
+    const match = cookieHeader.match(/(?:^|;\s*)ethio_session=([^;]+)/);
+    if (match) return decodeURIComponent(match[1]);
+  }
+  return undefined;
+}
 
+export async function authMiddleware(c: Context<AppEnv>, next: Next): Promise<Response | void> {
+  const token = extractAuthToken(c);
   if (!token) {
     return c.json({ error: 'Authentication required' }, 401);
   }
@@ -31,7 +41,21 @@ export async function authMiddleware(c: Context<AppEnv>, next: Next): Promise<Re
     return c.json({ error: 'Invalid or expired session' }, 401);
   }
 
+  const db = c.get('db');
+  const tokenHash = await hashSessionToken(token);
+  const session = await db
+    .selectFrom('sessions')
+    .select(['id', 'revoked_at', 'expires_at'])
+    .where('token_hash', '=', tokenHash)
+    .where('user_id', '=', payload.sub)
+    .executeTakeFirst();
+
+  if (!session || session.revoked_at !== null || new Date(session.expires_at).getTime() <= Date.now()) {
+    return c.json({ error: 'Session expired or revoked' }, 401);
+  }
+
   c.set('user', payload);
+  c.set('sessionToken', token);
   await next();
 }
 
@@ -46,25 +70,6 @@ export function requireRole(...allowedRoles: UserRole[]) {
     );
     if (!hasRole) {
       return c.json({ error: 'Forbidden: insufficient permissions' }, 403);
-    }
-    await next();
-  };
-}
-
-const rateBuckets = new Map<string, { count: number; resetAt: number }>();
-
-export function rateLimit(maxRequests = 120, windowMs = 60_000) {
-  return async (c: Context, next: Next): Promise<Response | void> => {
-    const ip = c.req.header('CF-Connecting-IP') ?? c.req.header('x-forwarded-for') ?? 'local';
-    const key = `${ip}:${c.req.path}`;
-    const now = Date.now();
-    const bucket = rateBuckets.get(key);
-    if (!bucket || bucket.resetAt < now) {
-      rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
-    } else if (bucket.count >= maxRequests) {
-      return c.json({ error: 'Too many requests, please try again later' }, 429);
-    } else {
-      bucket.count += 1;
     }
     await next();
   };
